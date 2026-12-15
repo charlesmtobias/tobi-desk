@@ -20,9 +20,10 @@ Do not propose features that need hardware that is not listed here.
 - **Audio:** audio HAT (WM8960 codec) with two built-in microphones and a small
   speaker. The speaker is small and quiet: good for chimes and short sounds,
   not music.
-- **Controls:** a 4-way joystick or D-pad (UP, DOWN, LEFT, RIGHT), two action
-  buttons (A, B), and a TALK button for push-to-talk and recording, plus the
-  touchscreen.
+- **Controls:** a 5-way switch (UP, DOWN, LEFT, RIGHT, and SELECT, the center
+  press), two action buttons (A, B), and a TALK button for push-to-talk and
+  recording, plus the touchscreen. The SET and RST buttons on the switch module
+  are not wired.
 - **Cooling:** heatsink and a small fan, powered directly from the header (no
   software control).
 - **Not installed:** no keyboard, no IR, no LEDs, no sensors, no camera. Text
@@ -38,7 +39,8 @@ pull-ups enabled. Pin numbers are BCM (GPIO) numbers.
 | UP      | 5    | 29 |
 | DOWN    | 6    | 31 |
 | LEFT    | 13   | 33 |
-| RIGHT   | 26   | 37 |
+| RIGHT   | 23   | 16 |
+| SELECT  | 24   | 18 |
 | A       | 16   | 36 |
 | B       | 22   | 15 |
 | TALK    | 12   | 32 |
@@ -49,7 +51,8 @@ Other connections, none of which are available to apps:
 - Fan: 3.3V on pin 1, ground on pin 9.
 - Audio HAT: uses GPIO 2, 3 (I2C) and 18, 19, 20, 21 (I2S). **Never use these
   for anything else.** Free GPIO pins for any future wiring: 4, 7, 8, 9, 10, 11,
-  14, 15, 17, 23, 24, 25, 27.
+  14, 15, 17, 25, 27.
+- **GPIO26 (physical pin 37) is damaged. Never use it.**
 
 ## Rules
 
@@ -76,6 +79,11 @@ Other connections, none of which are available to apps:
 8. **Test controls with `python3 hardware.py`** (add `--once` to exit after the
    first press) before debugging an app. If nothing prints when a button is
    pressed, the problem is wiring, not the app.
+9. **Never read buttons with gpiozero callbacks** (`Button`, `when_pressed`, and
+   so on) anywhere. `Controls` polls the pins on purpose. gpiozero's callbacks
+   run on one shared thread that dies for good if a late event arrives while
+   pins are being released, and after that no button works in that process.
+   Use `Controls.get_events()`, `is_down()`, or `on()` instead.
 
 ## Apps
 
@@ -125,7 +133,7 @@ if __name__ == "__main__":
 
 To use pygame key events instead, call `hardware.post_pygame_events(controls)`
 once per frame before `pygame.event.get()`. UP/DOWN/LEFT/RIGHT map to the arrow
-keys, A to SPACE, B to LEFT CTRL, and TALK to T.
+keys, SELECT to ENTER, A to SPACE, B to LEFT CTRL, and TALK to T.
 
 Voice input (push-to-talk):
 
