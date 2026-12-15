@@ -1,0 +1,598 @@
+"""Settings: device info and a few controls.
+
+Pages:
+    Network             Wi-Fi name, signal, IP address, how to log in over SSH
+    Claude status setup receiver status, host, port, and password for the hook
+    Display             brightness
+    System              temperature, memory, disk, uptime, power health
+    Power               restart and shut down
+
+Controls: UP / DOWN choose, A opens or confirms, B goes back (and leaves the
+app from the top menu). LEFT / RIGHT change brightness. Touch works too.
+
+Test mode: DESK_SETTINGS_DRY_RUN=1 changes nothing on the system (brightness
+is simulated, restart and shut down only print what they would do).
+On a laptop: DESK_WINDOWED=1 DESK_SETTINGS_DRY_RUN=1 python3 apps/settings/app.py
+"""
+
+NAME = "Settings"
+
+import getpass
+import glob
+import json
+import os
+import shutil
+import socket
+import subprocess
+import time
+import urllib.request
+
+import pygame
+
+import hardware
+import status_server
+
+SETTINGS_FILE = os.path.join(status_server.STATE_DIR, "settings.json")
+DRY_RUN = bool(os.environ.get("DESK_SETTINGS_DRY_RUN"))
+MIN_BRIGHTNESS = 0.1        # never allow a screen too dark to see and fix
+
+BG = (16, 18, 24)
+CARD = (34, 38, 50)
+ACCENT = (217, 119, 87)
+TEXT = (235, 235, 240)
+DIM = (150, 155, 170)
+TONES = {"ok": (110, 200, 140), "warn": (235, 170, 60), "bad": (240, 110, 110), None: TEXT}
+
+
+# --------------------------------------------------------------------------
+# Small helpers
+# --------------------------------------------------------------------------
+def run(cmd, timeout=3):
+    """Run a command and return its output, or "" on any failure."""
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return result.stdout.strip() if result.returncode == 0 else ""
+    except Exception:
+        return ""
+
+
+def read_text(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def load_settings():
+    try:
+        with open(SETTINGS_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_settings(settings):
+    try:
+        os.makedirs(status_server.STATE_DIR, exist_ok=True)
+        tmp = SETTINGS_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(settings, f)
+        os.replace(tmp, SETTINGS_FILE)
+    except OSError:
+        pass
+
+
+# --------------------------------------------------------------------------
+# Network and Claude status pages
+# --------------------------------------------------------------------------
+def wifi_info():
+    """Return (ssid, signal_percent_text); either may be None."""
+    out = run(["nmcli", "-t", "-f", "active,signal,ssid", "dev", "wifi"])
+    for line in out.splitlines():
+        parts = line.split(":", 2)
+        if len(parts) == 3 and parts[0] == "yes":
+            return parts[2].replace("\\:", ":"), parts[1]
+    return (run(["iwgetid", "-r"]) or None), None
+
+
+def ip_address():
+    for token in run(["hostname", "-I"]).split():
+        if token.count(".") == 3:        # first IPv4 address
+            return token
+    return None
+
+
+def network_rows():
+    ssid, signal = wifi_info()
+    ip = ip_address()
+    host = socket.gethostname()
+    user = getpass.getuser()
+    if ssid:
+        wifi, tone = ssid, "ok"
+    elif ip:
+        wifi, tone = "not on Wi-Fi", None
+    else:
+        wifi, tone = "not connected", "bad"
+    return [
+        ("Wi-Fi", wifi, tone),
+        ("Signal", ("%s%%" % signal) if signal else "-", None),
+        ("IP address", ip or "none", "ok" if ip else "bad"),
+        ("Name", host + ".local", None),
+        ("Log in with", "ssh %s@%s" % (user, ip or host + ".local"), None),
+    ]
+
+
+def receiver_running():
+    try:
+        url = "http://127.0.0.1:%d/health" % status_server.PORT
+        with urllib.request.urlopen(url, timeout=0.5) as response:
+            return response.status == 200
+    except Exception:
+        return False
+
+
+def read_token():
+    return os.environ.get("DESK_STATUS_TOKEN") or read_text(status_server.TOKEN_FILE) or None
+
+
+def status_rows():
+    running = receiver_running()
+    try:
+        sessions = len(status_server.read_active_sessions())
+    except Exception:
+        sessions = 0
+    return [
+        ("Receiver", "running" if running else "NOT running", "ok" if running else "bad"),
+        ("Host", socket.gethostname() + ".local", None),
+        ("IP address", ip_address() or "none", None),
+        ("Port", str(status_server.PORT), None),
+        ("Password", read_token() or "created when the receiver first starts", None),
+        ("Sessions", str(sessions), None),
+    ]
+
+
+# --------------------------------------------------------------------------
+# System page
+# --------------------------------------------------------------------------
+def cpu_temp():
+    try:
+        return int(read_text("/sys/class/thermal/thermal_zone0/temp")) / 1000.0
+    except ValueError:
+        return None
+
+
+def memory_text():
+    info = {}
+    try:
+        with open("/proc/meminfo", encoding="utf-8") as f:
+            for line in f:
+                key, _, rest = line.partition(":")
+                info[key] = int(rest.split()[0])          # kB
+    except (OSError, ValueError, IndexError):
+        return None
+    total, available = info.get("MemTotal"), info.get("MemAvailable")
+    if not total or available is None:
+        return None
+    return "%.1f of %.1f GB free" % (available / 1048576, total / 1048576)
+
+
+def uptime_text():
+    try:
+        seconds = int(float(read_text("/proc/uptime").split()[0]))
+    except (ValueError, IndexError):
+        return None
+    if seconds < 3600:
+        return "%d min" % (seconds // 60)
+    if seconds < 86400:
+        return "%d h %d min" % (seconds // 3600, (seconds % 3600) // 60)
+    return "%d days %d h" % (seconds // 86400, (seconds % 86400) // 3600)
+
+
+def power_health():
+    """Decode the Pi's own under-voltage / throttling flags."""
+    out = run(["vcgencmd", "get_throttled"])           # e.g. "throttled=0x50005"
+    try:
+        value = int(out.split("=")[1], 16)
+    except (IndexError, ValueError):
+        return None
+    if value & 0x1:
+        return "Under-voltage right now", "bad"
+    if value & 0xE:
+        return "Throttled right now", "bad"
+    if value & 0xF0000:
+        return "Dipped since boot", "warn"
+    return "OK", "ok"
+
+
+def system_rows():
+    rows = []
+    temp = cpu_temp()
+    if temp is not None:
+        rows.append(("Temperature", "%.1f C" % temp,
+                     "bad" if temp >= 80 else "warn" if temp >= 70 else "ok"))
+    memory = memory_text()
+    if memory:
+        rows.append(("Memory", memory, None))
+    try:
+        rows.append(("Disk", "%.1f GB free" % (shutil.disk_usage("/").free / 1e9), None))
+    except OSError:
+        pass
+    uptime = uptime_text()
+    if uptime:
+        rows.append(("Uptime", uptime, None))
+    health = power_health()
+    if health:
+        rows.append(("Power", health[0], health[1]))
+    model = read_text("/proc/device-tree/model").strip("\x00")
+    if model:
+        rows.append(("Model", model, None))
+    return rows or [("System", "no information available here", None)]
+
+
+# --------------------------------------------------------------------------
+# Brightness and power
+# --------------------------------------------------------------------------
+_simulated_brightness = [1.0]       # used in test mode
+
+
+def backlight_dir():
+    for folder in sorted(glob.glob("/sys/class/backlight/*")):
+        if (os.path.isfile(os.path.join(folder, "brightness"))
+                and os.path.isfile(os.path.join(folder, "max_brightness"))):
+            return folder
+    return None
+
+
+def read_brightness():
+    """Return brightness from 0 to 1, or None if it cannot be adjusted."""
+    if DRY_RUN:
+        return _simulated_brightness[0]
+    folder = backlight_dir()
+    if not folder:
+        return None
+    try:
+        maximum = int(read_text(os.path.join(folder, "max_brightness")))
+        current = int(read_text(os.path.join(folder, "brightness")))
+        return current / maximum if maximum else None
+    except ValueError:
+        return None
+
+
+def write_brightness(fraction):
+    """Set brightness. Returns an error message, or None on success."""
+    fraction = max(MIN_BRIGHTNESS, min(1.0, fraction))
+    if DRY_RUN:
+        _simulated_brightness[0] = fraction
+        return None
+    folder = backlight_dir()
+    if not folder:
+        return "No adjustable backlight found"
+    try:
+        maximum = int(read_text(os.path.join(folder, "max_brightness")))
+        with open(os.path.join(folder, "brightness"), "w", encoding="utf-8") as f:
+            f.write(str(int(round(fraction * maximum))))
+    except PermissionError:
+        return "No permission to change brightness"
+    except (OSError, ValueError):
+        return "Could not change brightness"
+    return None
+
+
+def power_command(action):
+    """action is "reboot" or "poweroff". Returns an error message or None."""
+    if DRY_RUN:
+        print("settings (test mode): would run systemctl", action)
+        return None
+    try:
+        result = subprocess.run(["systemctl", action], capture_output=True,
+                                text=True, timeout=10)
+    except Exception as error:
+        return "Could not run: %s" % error
+    if result.returncode != 0:
+        lines = [ln for ln in result.stderr.splitlines() if ln.strip()]
+        return lines[-1][:80] if lines else "The command failed"
+    return None
+
+
+# --------------------------------------------------------------------------
+# The app
+# --------------------------------------------------------------------------
+MENU = [
+    ("Network", "network"),
+    ("Claude status setup", "status"),
+    ("Display", "display"),
+    ("System", "system"),
+    ("Power", "power"),
+]
+INFO_PAGES = {
+    "network": ("Network", network_rows, ""),
+    "status": ("Claude status setup", status_rows,
+               "Put these in ~/.desk_status.json on the computer that runs Claude Code"),
+    "system": ("System", system_rows, ""),
+}
+POWER_ITEMS = [("Restart", "reboot"), ("Shut down", "poweroff")]
+CONFIRM_TEXT = {"reboot": "Restart now?", "poweroff": "Shut down now?"}
+BYE_TEXT = {"reboot": "Restarting...",
+            "poweroff": "Shutting down. You can unplug the power in a few seconds."}
+
+
+def make_fonts(height):
+    return {
+        "title": pygame.font.Font(None, int(height * 0.085)),
+        "item": pygame.font.Font(None, int(height * 0.07)),
+        "small": pygame.font.Font(None, int(height * 0.045)),
+    }
+
+
+class App:
+    def __init__(self, screen):
+        self.screen = screen
+        self.fonts = make_fonts(screen.get_height())
+        self.page = "menu"
+        self.sel = 0                    # selected row on the main menu
+        self.power_sel = 0
+        self.confirm = None             # "reboot" / "poweroff" while confirming
+        self.confirm_sel = 0            # 0 = Cancel, 1 = Yes
+        self.message = ""
+        self.bye_text = ""
+        self.settings = load_settings()
+        self.brightness = read_brightness()
+        self.rows = []
+        self.rows_time = 0.0
+        self.taps = []                  # [(rect, (kind, value))] rebuilt each frame
+        self.quit = False
+
+    # ---- input ----------------------------------------------------------
+    def go(self, page):
+        self.page = page
+        self.message = ""
+        self.rows = []
+        self.rows_time = 0.0
+        if page == "display":
+            self.brightness = read_brightness()
+        if page == "power":
+            self.power_sel = 0
+
+    def act(self, name):
+        """name is UP, DOWN, LEFT, RIGHT, A, or B."""
+        if self.page == "bye":
+            return
+        if self.confirm:
+            self._act_confirm(name)
+        elif self.page == "menu":
+            if name == "UP":
+                self.sel = (self.sel - 1) % len(MENU)
+            elif name == "DOWN":
+                self.sel = (self.sel + 1) % len(MENU)
+            elif name == "A":
+                self.go(MENU[self.sel][1])
+            elif name == "B":
+                self.quit = True
+        elif self.page == "display":
+            if name == "LEFT":
+                self.set_brightness((self.brightness or 1.0) - 0.1)
+            elif name == "RIGHT":
+                self.set_brightness((self.brightness or 1.0) + 0.1)
+            elif name in ("A", "B"):
+                self.go("menu")
+        elif self.page == "power":
+            if name in ("UP", "DOWN"):
+                self.power_sel = 1 - self.power_sel
+            elif name == "A":
+                self.confirm = POWER_ITEMS[self.power_sel][1]
+                self.confirm_sel = 0
+            elif name == "B":
+                self.go("menu")
+        elif name in ("A", "B"):        # info pages
+            self.go("menu")
+
+    def _act_confirm(self, name):
+        if name in ("UP", "DOWN", "LEFT", "RIGHT"):
+            self.confirm_sel = 1 - self.confirm_sel
+        elif name == "B":
+            self.confirm = None
+        elif name == "A":
+            action, yes = self.confirm, self.confirm_sel == 1
+            self.confirm = None
+            if yes:
+                self.do_power(action)
+
+    def do_power(self, action):
+        error = power_command(action)
+        if error:
+            self.message = error
+        elif DRY_RUN:
+            self.message = "(test mode) would run: systemctl %s" % action
+        else:
+            self.bye_text = BYE_TEXT[action]
+            self.page = "bye"
+
+    def set_brightness(self, fraction):
+        if self.brightness is None and not DRY_RUN:
+            self.message = "No adjustable backlight found"
+            return
+        error = write_brightness(fraction)
+        if error:
+            self.message = error
+            return
+        self.message = ""
+        self.brightness = round(max(MIN_BRIGHTNESS, min(1.0, fraction)), 2)
+        self.settings["brightness"] = self.brightness
+        save_settings(self.settings)
+
+    def tap(self, pos):
+        for rect, (kind, value) in self.taps:
+            if not rect.collidepoint(pos):
+                continue
+            if kind == "act":
+                self.act(value)
+            elif kind == "open":
+                self.sel = value
+                self.go(MENU[value][1])
+            elif kind == "power":
+                self.power_sel = value
+                self.act("A")
+            elif kind == "confirm":
+                self.confirm_sel = value
+                self.act("A")
+            elif kind == "bar":
+                self.set_brightness((pos[0] - value.x) / value.width)
+            return
+
+    # ---- drawing --------------------------------------------------------
+    def draw(self):
+        self.taps = []
+        self.screen.fill(BG)
+        if self.page == "menu":
+            self.draw_menu()
+        elif self.page == "display":
+            self.draw_display()
+        elif self.page == "power":
+            self.draw_power()
+        elif self.page == "bye":
+            self.draw_bye()
+        else:
+            self.draw_info()
+        if self.confirm:
+            self.draw_confirm()
+
+    def text(self, string, font, color, x, y):
+        surface = self.fonts[font].render(string, True, color)
+        self.screen.blit(surface, (x, y))
+        return surface
+
+    def center(self, string, font, color, y):
+        surface = self.fonts[font].render(string, True, color)
+        self.screen.blit(surface, ((self.screen.get_width() - surface.get_width()) // 2, y))
+
+    def header(self, title, back_label):
+        w, h = self.screen.get_size()
+        x, y, height = int(w * 0.04), int(h * 0.04), int(h * 0.09)
+        label = self.fonts["small"].render(back_label, True, DIM)
+        rect = pygame.Rect(x, y, label.get_width() + 40, height)
+        pygame.draw.rect(self.screen, CARD, rect, border_radius=12)
+        self.screen.blit(label, (rect.x + 20, rect.centery - label.get_height() // 2))
+        self.taps.append((rect, ("act", "B")))
+        heading = self.fonts["title"].render(title, True, TEXT)
+        self.screen.blit(heading, (rect.right + 30, y + (height - heading.get_height()) // 2))
+
+    def draw_menu(self):
+        w, h = self.screen.get_size()
+        self.header("Settings", "< Exit")
+        margin, row_h, gap, top = int(w * 0.04), int(h * 0.11), int(h * 0.02), int(h * 0.20)
+        for i, (label, _) in enumerate(MENU):
+            rect = pygame.Rect(margin, top + i * (row_h + gap), w - 2 * margin, row_h)
+            pygame.draw.rect(self.screen, ACCENT if i == self.sel else CARD, rect, border_radius=18)
+            surface = self.fonts["item"].render(label, True, TEXT)
+            self.screen.blit(surface, (rect.x + 30, rect.centery - surface.get_height() // 2))
+            self.taps.append((rect, ("open", i)))
+        self.text("UP / DOWN choose  |  A opens  |  B leaves", "small", DIM, margin, int(h * 0.93))
+
+    def draw_info(self):
+        w, h = self.screen.get_size()
+        title, gather, hint = INFO_PAGES[self.page]
+        if time.time() - self.rows_time > 2.0:
+            self.rows = gather()
+            self.rows_time = time.time()
+        self.header(title, "< Back")
+        margin, row_h, top = int(w * 0.04), int(h * 0.105), int(h * 0.20)
+        for i, (label, value, tone) in enumerate(self.rows):
+            rect = pygame.Rect(margin, top + i * row_h, w - 2 * margin, row_h - 8)
+            pygame.draw.rect(self.screen, CARD, rect, border_radius=14)
+            mid = rect.centery
+            surface = self.fonts["small"].render(label, True, DIM)
+            self.screen.blit(surface, (rect.x + 24, mid - surface.get_height() // 2))
+            surface = self.fonts["item"].render(str(value)[:44], True, TONES[tone])
+            self.screen.blit(surface, (rect.x + int(w * 0.26), mid - surface.get_height() // 2))
+        self.text(hint or "B or tap Back to return", "small", DIM, margin, int(h * 0.93))
+
+    def draw_display(self):
+        w, h = self.screen.get_size()
+        self.header("Display", "< Back")
+        if self.brightness is None:
+            self.center("No adjustable backlight found", "item", TONES["bad"], int(h * 0.40))
+        else:
+            self.center("Brightness  %d%%" % round(self.brightness * 100), "title", TEXT, int(h * 0.28))
+            bar = pygame.Rect(int(w * 0.12), int(h * 0.50), int(w * 0.76), int(h * 0.12))
+            pygame.draw.rect(self.screen, CARD, bar, border_radius=20)
+            fill = bar.copy()
+            fill.width = int(bar.width * self.brightness)
+            pygame.draw.rect(self.screen, ACCENT, fill, border_radius=20)
+            self.taps.append((bar, ("bar", bar)))
+            self.center("LEFT / RIGHT, or tap the bar", "small", DIM, int(h * 0.68))
+        if self.message:
+            self.center(self.message, "small", TONES["bad"], int(h * 0.80))
+
+    def draw_power(self):
+        w, h = self.screen.get_size()
+        self.header("Power", "< Back")
+        margin, row_h, gap, top = int(w * 0.04), int(h * 0.13), int(h * 0.03), int(h * 0.22)
+        for i, (label, _) in enumerate(POWER_ITEMS):
+            rect = pygame.Rect(margin, top + i * (row_h + gap), w - 2 * margin, row_h)
+            pygame.draw.rect(self.screen, ACCENT if i == self.power_sel else CARD, rect, border_radius=18)
+            surface = self.fonts["item"].render(label, True, TEXT)
+            self.screen.blit(surface, (rect.x + 30, rect.centery - surface.get_height() // 2))
+            self.taps.append((rect, ("power", i)))
+        if self.message:
+            self.center(self.message, "small", TONES["bad"], int(h * 0.74))
+        self.text("UP / DOWN choose  |  A selects  |  B goes back", "small", DIM, margin, int(h * 0.93))
+
+    def draw_confirm(self):
+        w, h = self.screen.get_size()
+        shade = pygame.Surface((w, h), pygame.SRCALPHA)
+        shade.fill((0, 0, 0, 175))
+        self.screen.blit(shade, (0, 0))
+        self.taps = []                  # the dialog takes over all taps
+        box = pygame.Rect(int(w * 0.18), int(h * 0.28), int(w * 0.64), int(h * 0.44))
+        pygame.draw.rect(self.screen, CARD, box, border_radius=24)
+        self.center(CONFIRM_TEXT[self.confirm], "title", TEXT, box.y + int(h * 0.06))
+        for i, label in enumerate(("Cancel", "Yes")):
+            rect = pygame.Rect(box.x + int(box.width * (0.07 + 0.47 * i)), box.y + int(h * 0.22),
+                               int(box.width * 0.39), int(h * 0.12))
+            pygame.draw.rect(self.screen, ACCENT if i == self.confirm_sel else BG, rect, border_radius=16)
+            surface = self.fonts["item"].render(label, True, TEXT)
+            self.screen.blit(surface, (rect.centerx - surface.get_width() // 2,
+                                       rect.centery - surface.get_height() // 2))
+            self.taps.append((rect, ("confirm", i)))
+
+    def draw_bye(self):
+        h = self.screen.get_height()
+        self.center(self.bye_text, "item", TEXT, int(h * 0.42))
+
+
+# --------------------------------------------------------------------------
+# Main loop
+# --------------------------------------------------------------------------
+KEYS = {
+    pygame.K_UP: "UP", pygame.K_DOWN: "DOWN", pygame.K_LEFT: "LEFT", pygame.K_RIGHT: "RIGHT",
+    pygame.K_SPACE: "A", pygame.K_RETURN: "A",
+    pygame.K_ESCAPE: "B", pygame.K_BACKSPACE: "B", pygame.K_LCTRL: "B",
+}
+
+
+def main():
+    screen = hardware.open_screen("Settings")
+    controls = hardware.Controls()
+    app = App(screen)
+    clock = pygame.time.Clock()
+    while not app.quit:
+        for name in controls.get_events():
+            app.act(name)
+        for event in pygame.event.get():
+            if event.type == pygame.QUIT:
+                app.quit = True
+            elif event.type == pygame.KEYDOWN and event.key in KEYS:
+                app.act(KEYS[event.key])
+            elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+                app.tap(event.pos)
+        app.draw()
+        pygame.display.flip()
+        clock.tick(10)
+    controls.close()
+    pygame.quit()
+
+
+if __name__ == "__main__":
+    main()

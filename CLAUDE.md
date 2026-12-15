@@ -3,15 +3,16 @@
 This repo runs on a small desk device built around a Raspberry Pi. It is meant
 to be a blank slate: a status display and notes tool out of the box, which its
 owner extends with his own apps (games, tools, whatever he wants). When asked to
-add a feature, build it as an app (see below) rather than changing the core.
+add a feature, build it as an app (see "Apps" below) rather than changing the
+core files.
 
 ## Hardware (what is physically installed)
 
 The case is closed and will not be opened, so this is everything the device has.
 Do not propose features that need hardware that is not listed here.
 
-- **Computer:** Raspberry Pi 4 Model B, 2GB RAM, Raspberry Pi OS. Memory is
-  limited, so keep apps light and avoid heavy dependencies.
+- **Computer:** Raspberry Pi 4 Model B, 4GB RAM (about 3.7 GiB usable),
+  Raspberry Pi OS 64-bit. Keep apps light and avoid heavy dependencies.
 - **Screen:** official Raspberry Pi 5" Touch Display 2, capacitive multi-touch.
   Native resolution is 720x1280 (portrait), used in landscape (1280x720), so
   the OS display rotation is set to match. The screen is small and dense: use
@@ -19,8 +20,9 @@ Do not propose features that need hardware that is not listed here.
 - **Audio:** audio HAT (WM8960 codec) with two built-in microphones and a small
   speaker. The speaker is small and quiet: good for chimes and short sounds,
   not music.
-- **Controls:** a 4-way joystick (UP, DOWN, LEFT, RIGHT), two action buttons
-  (A, B), and a TALK button for push-to-talk and recording, plus the touchscreen.
+- **Controls:** a 4-way joystick or D-pad (UP, DOWN, LEFT, RIGHT), two action
+  buttons (A, B), and a TALK button for push-to-talk and recording, plus the
+  touchscreen.
 - **Cooling:** heatsink and a small fan, powered directly from the header (no
   software control).
 - **Not installed:** no keyboard, no IR, no LEDs, no sensors, no camera. Text
@@ -52,37 +54,78 @@ Other connections, none of which are available to apps:
 ## Rules
 
 1. **All hardware access goes through `hardware.py`.** Import `Controls`,
-   `PINS`, `play_wav`, `start_recording`, and so on from it. Never hardcode a
-   GPIO number or open a pin directly in an app. If a pin has to change, edit
-   `hardware.py` and nothing else.
+   `PINS`, `open_screen`, `play_wav`, `start_recording`, and so on from it.
+   Never hardcode a GPIO number or open a pin directly in an app. If a pin has
+   to change, edit `hardware.py` and nothing else.
 2. **Never use the reserved audio pins** (2, 3, 18, 19, 20, 21).
 3. **Do not edit `/boot/firmware/config.txt`, audio config, or display
    rotation** without asking first, and tell the owner what you changed. A bad
    edit can make the device hard to recover.
-4. **Apps must not crash the launcher.** Catch exceptions at the top of `run()`
-   and return to the launcher with an error message on screen.
-5. **Keep apps self-contained.** One folder per app under `apps/`, with its own
+4. **Create one `Controls()` per process.** Only one process can hold the
+   buttons at a time. The launcher releases them while an app runs, so an app
+   should create its own `Controls()` at startup and call `close()` on exit.
+5. **Do not remove the exit combo.** Holding A and B together for 1.5 seconds
+   ends the running app and returns to the launcher. It lives in `Controls`, so
+   it works even if an app's loop has frozen. An app that needs A and B held
+   together for longer than that should use something else.
+6. **Let errors surface.** It is fine for an app to crash: the launcher shows the
+   last line of the error and returns to the menu. Do not silently swallow
+   exceptions.
+7. **Keep apps self-contained.** One folder per app under `apps/`, with its own
    assets. Do not modify another app to add a feature to yours.
-6. **Test controls with `python3 hardware.py`** before debugging an app. If
-   nothing prints when a button is pressed, the problem is wiring, not the app.
+8. **Test controls with `python3 hardware.py`** (add `--once` to exit after the
+   first press) before debugging an app. If nothing prints when a button is
+   pressed, the problem is wiring, not the app.
 
-## Using the controls in an app
+## Apps
+
+```
+hardware.py         hardware layer: pins, controls, screen, audio
+launcher.py         the menu the device boots into
+apps/<name>/app.py  one folder per app; run as its own process
+apps/hello/         a minimal example to copy
+apps/status/        the Claude status display
+apps/settings/      device info, brightness, restart and shut down
+status_server.py    background receiver for status messages (see below)
+tools/              scripts for the owner's other computer, not for this device
+state/              runtime data (status, password); not in git
+```
+
+To add an app: make `apps/<name>/app.py` and put `NAME = "Label"` near the top
+of it (this is the text in the menu). The launcher finds it on its next start,
+and again each time an app exits. Apps are started with the project folder on
+`PYTHONPATH`, so `import hardware` works from inside an app.
+
+A typical app:
 
 ```python
-from hardware import Controls, SCREEN_W, SCREEN_H, post_pygame_events
+NAME = "My App"
 
-controls = Controls()
+import pygame
+import hardware
 
-# Polling / event style:
-for name in controls.get_events():   # e.g. "UP", "A", "TALK"
-    ...
-if controls.is_down("A"):            # held state
-    ...
+def main():
+    screen = hardware.open_screen("My App")   # full screen on the device
+    controls = hardware.Controls()            # hold A + B to quit, built in
+    clock = pygame.time.Clock()
+    while True:
+        for name in controls.get_events():    # "UP", "A", "TALK", ...
+            ...
+        if controls.is_down("A"):             # held state
+            ...
+        for event in pygame.event.get():      # touch arrives as mouse clicks
+            ...
+        # draw, then:
+        pygame.display.flip()
+        clock.tick(30)
 
-# pygame style: call once per frame before pygame.event.get().
-# UP/DOWN/LEFT/RIGHT -> arrow keys, A -> SPACE, B -> LEFT CTRL, TALK -> T.
-post_pygame_events(controls)
+if __name__ == "__main__":
+    main()
 ```
+
+To use pygame key events instead, call `hardware.post_pygame_events(controls)`
+once per frame before `pygame.event.get()`. UP/DOWN/LEFT/RIGHT map to the arrow
+keys, A to SPACE, B to LEFT CTRL, and TALK to T.
 
 Voice input (push-to-talk):
 
@@ -93,28 +136,78 @@ proc = start_recording("/tmp/note.wav")   # when TALK is pressed
 stop_recording(proc)                      # when TALK is released
 ```
 
-## App layout (planned)
+## Developing on a laptop
 
-The launcher is not written yet. The intended structure:
+`DESK_WINDOWED=1 python3 launcher.py` runs the launcher in a window, and the same
+variable works for any single app. With no GPIO available, `Controls` stays
+silent, so use the keyboard: arrow keys, SPACE or ENTER to open or act, ESC to
+quit the launcher or an app.
+
+## Claude status feature
+
+Shows what Claude Code is doing on the owner's computer. Three parts:
 
 ```
-hardware.py        hardware layer (exists)
-launcher.py        lists and starts apps (to be written)
-apps/<name>/app.py each app exposes NAME and run(screen, controls)
+tools/claude_status_hook.py   runs on the OWNER'S COMPUTER, called by Claude Code hooks
+status_server.py              runs on this device, receives the messages
+apps/status/app.py            the Status app: full-screen color + chime
 ```
 
-Each app should take over the full screen while it runs and return to the
-launcher when it exits. Planned default apps:
+- The hook script sends `{"session", "project", "state"}` to the receiver with
+  an HTTP POST to `/event` on port 8765. State is `idle`, `working`,
+  `needs_you`, `done`, or `ended`. The `X-Desk-Token` header must match the
+  password in `state/token.txt`.
+- The receiver keeps the latest state of each session in `state/status.json`.
+  Apps read it with `status_server.read_sessions()`. Do not write that file
+  from an app; go through the receiver.
+- `tools/claude-hooks-example.json` maps Claude Code events to states
+  (UserPromptSubmit and PostToolUse to working, PermissionRequest and
+  StopFailure to needs_you, Stop to done, SessionEnd to ended). The Notification
+  event is deliberately not used: Claude Code also sends it as an idle reminder,
+  which made the screen turn orange when nothing needed attention. It goes into
+  `~/.claude/settings.json` on the owner's computer, and the script reads its
+  device address and password from `~/.desk_status.json` there.
+- The hook script is built never to slow Claude Code down: it prints nothing,
+  always exits 0, gives up after about a second, and backs off for a minute
+  when the device is unreachable. Keep it that way.
+- Sessions that go silent expire on their own (`EXPIRY_SECONDS` in
+  `status_server.py`), so a closed or crashed Claude Code window cannot leave a
+  stale status on the screen. Apps should read sessions with
+  `read_active_sessions()`, not `read_sessions()`.
+- Run the receiver with `python3 status_server.py`. It is not set up to start
+  at boot yet.
+- Preview the Status screen without any hooks:
+  `DESK_STATUS_DEMO=1 python3 apps/status/app.py` (cycles through the states).
+- Claude Code sessions that run in the cloud do not read the owner's local
+  settings, so they will not report status.
 
-1. **Status:** idle screen showing Claude status. The plan is for Claude Code
-   hooks on the owner's main computer to send a small HTTP request to this
-   device when a session finishes or needs input, and for the device to show
-   it with a color change and a chime. Check the current Claude Code hooks
-   documentation before building this.
-2. **Notes:** hold TALK to record a voice note, transcribe it, and save it to a
+## Settings app
+
+`apps/settings/app.py` shows the Wi-Fi name and signal, IP address, the SSH
+command to log in, the status receiver's host, port, and password, system
+health (temperature, memory, disk, uptime, under-voltage check), and has
+brightness and restart or shut down.
+
+- Brightness is written to `/sys/class/backlight/*/brightness`, never below
+  10%, and saved in `state/settings.json`. Nothing re-applies the saved value at
+  boot yet, so do that when boot startup is set up.
+- Writing the backlight needs permission. If the Display page says "No
+  permission to change brightness", the fix is a udev rule that makes the file
+  writable by the `video` group. Ask the owner before adding it.
+- Restart and shut down run `systemctl reboot` and `systemctl poweroff`, with a
+  confirmation step that defaults to Cancel.
+- Test mode: `DESK_SETTINGS_DRY_RUN=1` simulates brightness and only prints what
+  restart and shut down would do. Use it when developing on a laptop.
+- Not built yet: changing Wi-Fi from the screen (needs an on-screen keyboard),
+  sound volume (waits for the audio board), time zone and clock format.
+
+## Planned (not yet written)
+
+1. **Notes:** hold TALK to record a voice note, transcribe it, and save it to a
    file that syncs to the owner's main computer.
-3. **Game:** an Asteroids-style example showing the screen, joystick, and
+2. **Game:** an Asteroids-style example showing the screen, joystick, and
    buttons working together.
+3. Starting the launcher and the status receiver automatically at boot.
 
 ## Known unknowns (update this file when verified)
 
@@ -125,4 +218,5 @@ launcher when it exits. Planned default apps:
 - [ ] Whether the audio HAT has an onboard button, and which GPIO it uses. If it
       collides with a pin in the table above, fix the table.
 - [ ] Display rotation: confirm 1280x720 landscape matches the case.
-- [ ] Which Python packages are installed (pygame, gpiozero).
+- [ ] Whether the launcher's full-screen mode behaves on the real display (it
+      has only been tested headless).
