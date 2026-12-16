@@ -6,7 +6,7 @@ the screen with one color:
     blue    Working     Claude is busy
     orange  Needs you   waiting on a permission or an answer
     green   Done        finished its turn
-    gray    Idle        nothing happening
+    light   Idle        nothing happening
 
 If several sessions are open, the one that most needs attention is shown
 large and the others are listed below it. A short chime plays when the
@@ -28,12 +28,13 @@ import pygame
 
 import hardware
 import status_server
+import theme
 
 COLORS = {
-    "working":   (52, 105, 190),
-    "needs_you": (214, 120, 30),
-    "done":      (46, 150, 96),
-    "idle":      (34, 38, 50),
+    "working":   theme.BLUE,
+    "needs_you": theme.ORANGE,
+    "done":      theme.GREEN,
+    "idle":      (242, 242, 247),
 }
 LABELS = {
     "working": "Working",
@@ -42,8 +43,10 @@ LABELS = {
     "idle": "Idle",
 }
 PRIORITY = ("needs_you", "working", "done", "idle")   # most urgent first
-WHITE = (245, 245, 250)
-LIGHT = (222, 228, 240)
+WHITE = (255, 255, 255)
+LIGHT = (240, 244, 255)         # secondary text on a colored screen
+DARK = theme.TEXT               # main text on the light idle screen
+DIM = theme.DIM                 # secondary text on the light idle screen
 
 
 # --------------------------------------------------------------------------
@@ -133,20 +136,23 @@ def play(path):
 # --------------------------------------------------------------------------
 def make_fonts(height):
     return {
-        "huge": pygame.font.Font(None, int(height * 0.20)),
-        "big": pygame.font.Font(None, int(height * 0.09)),
-        "mid": pygame.font.Font(None, int(height * 0.065)),
-        "small": pygame.font.Font(None, int(height * 0.045)),
+        "huge": theme.font(int(height * 0.17), bold=True),
+        "big": theme.font(int(height * 0.075), bold=True),
+        "mid": theme.font(int(height * 0.055)),
+        "small": theme.font(int(height * 0.040)),
     }
 
 
 def render(screen, fonts, sessions, chime_on, now):
     state, top, others = summarize(sessions)
     w, h = screen.get_size()
+    idle = state == "idle"
+    fg = DARK if idle else WHITE              # main text
+    sub = DIM if idle else LIGHT              # secondary text
     screen.fill(COLORS[state])
 
-    def center(text, font, y, color=WHITE):
-        surface = font.render(text, True, color)
+    def center(text, font, y, color=None):
+        surface = font.render(text, True, color or fg)
         screen.blit(surface, ((w - surface.get_width()) // 2, y))
 
     center(LABELS[state], fonts["huge"], int(h * 0.20))
@@ -154,20 +160,20 @@ def render(screen, fonts, sessions, chime_on, now):
         center((top.get("project") or "Claude Code")[:40], fonts["big"], int(h * 0.50))
         detail = phrase(state, now - top.get("since", now))
         if detail:
-            center(detail, fonts["mid"], int(h * 0.61))
+            center(detail, fonts["mid"], int(h * 0.61), sub)
     else:
-        center("No Claude sessions yet", fonts["mid"], int(h * 0.55))
+        center("No Claude sessions yet", fonts["mid"], int(h * 0.55), sub)
 
     y = int(h * 0.74)
     for session in others[:3]:
         name = (session.get("project") or "session")[:24]
-        center("%s: %s" % (name, LABELS[session["state"]]), fonts["small"], y, LIGHT)
+        center("%s: %s" % (name, LABELS[session["state"]]), fonts["small"], y, sub)
         y += int(h * 0.055)
     if len(others) > 3:
-        center("+%d more" % (len(others) - 3), fonts["small"], y, LIGHT)
+        center("+%d more" % (len(others) - 3), fonts["small"], y, sub)
 
     footer = "TALK: chime %s  |  hold A + B to leave" % ("on" if chime_on else "off")
-    center(footer, fonts["small"], int(h * 0.93), LIGHT)
+    center(footer, fonts["small"], int(h * 0.93), sub)
 
 
 # --------------------------------------------------------------------------

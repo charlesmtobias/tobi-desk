@@ -31,17 +31,19 @@ import pygame
 
 import hardware
 import status_server
+import theme
 
 SETTINGS_FILE = os.path.join(status_server.STATE_DIR, "settings.json")
 DRY_RUN = bool(os.environ.get("DESK_SETTINGS_DRY_RUN"))
 MIN_BRIGHTNESS = 0.1        # never allow a screen too dark to see and fix
 
-BG = (16, 18, 24)
-CARD = (34, 38, 50)
-ACCENT = (217, 119, 87)
-TEXT = (235, 235, 240)
-DIM = (150, 155, 170)
-TONES = {"ok": (110, 200, 140), "warn": (235, 170, 60), "bad": (240, 110, 110), None: TEXT}
+CARD = theme.CARD
+ACCENT = theme.ACCENT
+TEXT = theme.TEXT
+DIM = theme.DIM
+WHITE = theme.TEXT_ON_ACCENT
+TRACK = theme.TRACK
+TONES = {"ok": theme.TEXT_GREEN, "warn": theme.TEXT_ORANGE, "bad": theme.TEXT_RED, None: TEXT}
 
 
 # --------------------------------------------------------------------------
@@ -320,9 +322,9 @@ BYE_TEXT = {"reboot": "Restarting...",
 
 def make_fonts(height):
     return {
-        "title": pygame.font.Font(None, int(height * 0.085)),
-        "item": pygame.font.Font(None, int(height * 0.07)),
-        "small": pygame.font.Font(None, int(height * 0.045)),
+        "title": theme.font(int(height * 0.075), bold=True),
+        "item": theme.font(int(height * 0.058)),
+        "small": theme.font(int(height * 0.040)),
     }
 
 
@@ -444,7 +446,7 @@ class App:
     # ---- drawing --------------------------------------------------------
     def draw(self):
         self.taps = []
-        self.screen.fill(BG)
+        self.screen.blit(theme.background(self.screen.get_size()), (0, 0))
         if self.page == "menu":
             self.draw_menu()
         elif self.page == "display":
@@ -470,9 +472,9 @@ class App:
     def header(self, title, back_label):
         w, h = self.screen.get_size()
         x, y, height = int(w * 0.04), int(h * 0.04), int(h * 0.09)
-        label = self.fonts["small"].render(back_label, True, DIM)
+        label = self.fonts["small"].render(back_label, True, ACCENT)
         rect = pygame.Rect(x, y, label.get_width() + 40, height)
-        pygame.draw.rect(self.screen, CARD, rect, border_radius=12)
+        theme.card(self.screen, rect, CARD, radius=14)
         self.screen.blit(label, (rect.x + 20, rect.centery - label.get_height() // 2))
         self.taps.append((rect, ("act", "B")))
         heading = self.fonts["title"].render(title, True, TEXT)
@@ -484,8 +486,8 @@ class App:
         margin, row_h, gap, top = int(w * 0.04), int(h * 0.11), int(h * 0.02), int(h * 0.20)
         for i, (label, _) in enumerate(MENU):
             rect = pygame.Rect(margin, top + i * (row_h + gap), w - 2 * margin, row_h)
-            pygame.draw.rect(self.screen, ACCENT if i == self.sel else CARD, rect, border_radius=18)
-            surface = self.fonts["item"].render(label, True, TEXT)
+            theme.card(self.screen, rect, ACCENT if i == self.sel else CARD, radius=18)
+            surface = self.fonts["item"].render(label, True, WHITE if i == self.sel else TEXT)
             self.screen.blit(surface, (rect.x + 30, rect.centery - surface.get_height() // 2))
             self.taps.append((rect, ("open", i)))
         self.text("UP / DOWN choose  |  A opens  |  B leaves", "small", DIM, margin, int(h * 0.93))
@@ -500,7 +502,7 @@ class App:
         margin, row_h, top = int(w * 0.04), int(h * 0.105), int(h * 0.20)
         for i, (label, value, tone) in enumerate(self.rows):
             rect = pygame.Rect(margin, top + i * row_h, w - 2 * margin, row_h - 8)
-            pygame.draw.rect(self.screen, CARD, rect, border_radius=14)
+            theme.card(self.screen, rect, CARD, radius=14, shadow_on=False)
             mid = rect.centery
             surface = self.fonts["small"].render(label, True, DIM)
             self.screen.blit(surface, (rect.x + 24, mid - surface.get_height() // 2))
@@ -516,7 +518,7 @@ class App:
         else:
             self.center("Brightness  %d%%" % round(self.brightness * 100), "title", TEXT, int(h * 0.28))
             bar = pygame.Rect(int(w * 0.12), int(h * 0.50), int(w * 0.76), int(h * 0.12))
-            pygame.draw.rect(self.screen, CARD, bar, border_radius=20)
+            pygame.draw.rect(self.screen, TRACK, bar, border_radius=20)
             fill = bar.copy()
             fill.width = int(bar.width * self.brightness)
             pygame.draw.rect(self.screen, ACCENT, fill, border_radius=20)
@@ -531,8 +533,8 @@ class App:
         margin, row_h, gap, top = int(w * 0.04), int(h * 0.13), int(h * 0.03), int(h * 0.22)
         for i, (label, _) in enumerate(POWER_ITEMS):
             rect = pygame.Rect(margin, top + i * (row_h + gap), w - 2 * margin, row_h)
-            pygame.draw.rect(self.screen, ACCENT if i == self.power_sel else CARD, rect, border_radius=18)
-            surface = self.fonts["item"].render(label, True, TEXT)
+            theme.card(self.screen, rect, ACCENT if i == self.power_sel else CARD, radius=18)
+            surface = self.fonts["item"].render(label, True, WHITE if i == self.power_sel else TEXT)
             self.screen.blit(surface, (rect.x + 30, rect.centery - surface.get_height() // 2))
             self.taps.append((rect, ("power", i)))
         if self.message:
@@ -542,17 +544,17 @@ class App:
     def draw_confirm(self):
         w, h = self.screen.get_size()
         shade = pygame.Surface((w, h), pygame.SRCALPHA)
-        shade.fill((0, 0, 0, 175))
+        shade.fill((0, 0, 0, 85))
         self.screen.blit(shade, (0, 0))
         self.taps = []                  # the dialog takes over all taps
         box = pygame.Rect(int(w * 0.18), int(h * 0.28), int(w * 0.64), int(h * 0.44))
-        pygame.draw.rect(self.screen, CARD, box, border_radius=24)
+        theme.card(self.screen, box, CARD, radius=24)
         self.center(CONFIRM_TEXT[self.confirm], "title", TEXT, box.y + int(h * 0.06))
         for i, label in enumerate(("Cancel", "Yes")):
             rect = pygame.Rect(box.x + int(box.width * (0.07 + 0.47 * i)), box.y + int(h * 0.22),
                                int(box.width * 0.39), int(h * 0.12))
-            pygame.draw.rect(self.screen, ACCENT if i == self.confirm_sel else BG, rect, border_radius=16)
-            surface = self.fonts["item"].render(label, True, TEXT)
+            pygame.draw.rect(self.screen, ACCENT if i == self.confirm_sel else TRACK, rect, border_radius=16)
+            surface = self.fonts["item"].render(label, True, WHITE if i == self.confirm_sel else TEXT)
             self.screen.blit(surface, (rect.centerx - surface.get_width() // 2,
                                        rect.centery - surface.get_height() // 2))
             self.taps.append((rect, ("confirm", i)))
@@ -579,7 +581,7 @@ def main():
     clock = pygame.time.Clock()
     while not app.quit:
         for name in controls.get_events():
-            app.act(name)
+            app.act("A" if name == "SELECT" else name)
         for event in pygame.event.get():
             if event.type == pygame.QUIT:
                 app.quit = True

@@ -89,7 +89,8 @@ Other connections, none of which are available to apps:
 
 ```
 hardware.py         hardware layer: pins, controls, screen, audio
-launcher.py         the menu the device boots into
+launcher.py         the home screen the device boots into: a grid of app icons
+theme.py            the shared light, Apple-style look (colors, fonts, cards, icons)
 apps/<name>/app.py  one folder per app; run as its own process
 apps/hello/         a minimal example to copy
 apps/status/        the Claude status display
@@ -143,6 +144,40 @@ proc = start_recording("/tmp/note.wav")   # when TALK is pressed
 ...
 stop_recording(proc)                      # when TALK is released
 ```
+
+## Look and feel
+
+The device uses a light, Apple-style theme, defined once in `theme.py`. The
+launcher, Settings, Status, and Hello all use it. New utility apps should too:
+
+```python
+import theme
+screen.blit(theme.background(screen.get_size()), (0, 0))   # soft light gradient
+theme.card(screen, rect)                                    # white rounded card
+font = theme.font(36, bold=True)                            # clean system font
+# colors: theme.TEXT, theme.DIM, theme.ACCENT, theme.GREEN, theme.ORANGE, ...
+```
+
+Games and full-screen visuals may use their own style (Asteroids is black with
+white vector lines on purpose). Keep text large and touch targets big.
+
+The launcher shows each app as a rounded icon with its name underneath. An app
+chooses its icon with two optional lines near the top of its `app.py`:
+
+```python
+NAME = "My Game"
+ICON = "game"              # status, settings, hello, asteroids, clock, notes, game
+ICON_COLOR = "#FF9500"     # optional
+```
+
+With no `ICON`, the app gets a colored tile with the first letter of its name,
+and a color is chosen for it automatically. Icons are drawn in code, so there
+are no image files. To add a new built-in symbol, add it to `draw_glyph()` in
+`theme.py`.
+
+In the launcher the joystick moves between icons, pressing it (SELECT) or A
+opens one, and tapping an icon opens it. The top right shows the current
+Claude status.
 
 ## Developing on a laptop
 
