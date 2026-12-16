@@ -18,6 +18,9 @@ Giving an app its own icon: near the top of the app's app.py, add
     ICON = "game"              # status, settings, hello, asteroids, clock,
                                # notes, game; anything else shows the first letter
     ICON_COLOR = "#FF9500"     # optional; otherwise a color is picked for it
+
+or put a picture named icon.png in the app's folder (apps/my_game/icon.png).
+A picture replaces the drawn icon. Square, at least 300 x 300 pixels, works best.
 """
 
 import math
@@ -94,8 +97,10 @@ def discover_apps():
         path = os.path.join(APPS_DIR, folder, "app.py")
         if os.path.isfile(path):
             name, glyph, color = _read_meta(path, folder)
+            image = os.path.join(os.path.dirname(path), "icon.png")
             apps.append({"name": name, "path": path, "dir": os.path.dirname(path),
-                         "glyph": glyph, "color": color})
+                         "glyph": glyph, "color": color,
+                         "image": image if os.path.isfile(image) else None})
     return apps
 
 
@@ -193,9 +198,19 @@ class Home:
         return L
 
     def icon(self, app, tile):
-        key = ("icon", app["glyph"], app["color"], app["name"][:1].upper(), tile)
+        letter = app["name"][:1].upper()
+        stamp = None
+        if app.get("image"):
+            try:
+                stamp = os.path.getmtime(app["image"])     # a changed file is reloaded
+            except OSError:
+                stamp = None
+        key = ("icon", app["glyph"], app["color"], letter, tile, app.get("image"), stamp)
         if key not in self.cache:
-            self.cache[key] = theme.make_icon(tile, app["color"], app["glyph"], app["name"][:1].upper())
+            picture = None
+            if stamp is not None:
+                picture = theme.make_image_icon(tile, app["image"], app["color"])
+            self.cache[key] = picture or theme.make_icon(tile, app["color"], app["glyph"], letter)
         return self.cache[key]
 
     def ring(self, tile):

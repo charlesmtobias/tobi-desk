@@ -171,9 +171,15 @@ ICON_COLOR = "#FF9500"     # optional
 ```
 
 With no `ICON`, the app gets a colored tile with the first letter of its name,
-and a color is chosen for it automatically. Icons are drawn in code, so there
-are no image files. To add a new built-in symbol, add it to `draw_glyph()` in
-`theme.py`.
+and a color is chosen for it automatically. Icons are drawn in code by default.
+To add a new built-in symbol, add it to `draw_glyph()` in `theme.py`.
+
+An app can use its own picture instead: put a file named `icon.png` in the
+app's folder (`apps/my_game/icon.png`). It replaces the drawn icon. Use a
+square picture of at least 300 x 300 pixels. A wide or tall picture is cropped
+to fill the rounded tile, a transparent picture shows the app's color behind
+it, and the launcher rounds the corners itself. A file over 10 MB, or one that
+is not a readable picture, is ignored and the drawn icon is used.
 
 In the launcher the joystick moves between icons, pressing it (SELECT) or A
 opens one, and tapping an icon opens it. The top right shows the current

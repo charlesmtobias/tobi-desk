@@ -13,12 +13,14 @@ usually do.
 Colors follow Apple's system palette. Text on a light background uses TEXT
 and DIM; text on an ACCENT or colored fill uses TEXT_ON_ACCENT.
 
-Icons are drawn in code, so there are no image files. Built-in glyphs:
-status, settings, hello, asteroids, clock, notes, game. Anything else gets the
-app's first letter on a colored tile.
+Icons are drawn in code by default. Built-in glyphs: status, settings, hello,
+asteroids, clock, notes, game. Anything else gets the app's first letter on a
+colored tile. An app can instead supply its own picture as icon.png in its
+folder (see make_image_icon).
 """
 
 import math
+import os
 
 import pygame
 
@@ -123,18 +125,57 @@ def card(surface, rect, color=CARD, radius=18, shadow_on=True, border=True):
 # --------------------------------------------------------------------------
 # App icons
 # --------------------------------------------------------------------------
-def make_icon(size, base, glyph, letter="?"):
-    """A rounded-square app icon with a gradient and a white glyph."""
-    S = size * 2                                     # draw big, then shrink for smooth edges
+def _gradient_tile(S, base):
+    """A square of S pixels with the soft top-to-bottom gradient icons sit on."""
     tile = pygame.Surface((S, S), pygame.SRCALPHA)
     top, bottom = _mix(base, (255, 255, 255), 0.22), _mix(base, (0, 0, 0), 0.10)
     for y in range(S):
         pygame.draw.line(tile, _mix(top, bottom, y / (S - 1)), (0, y), (S, y))
-    draw_glyph(tile, glyph, base, letter)
+    return tile
+
+
+def _round_and_shrink(tile, size):
+    """Cut the corners of a double-size tile and shrink it, for smooth edges."""
+    S = tile.get_width()
     mask = pygame.Surface((S, S), pygame.SRCALPHA)
     pygame.draw.rect(mask, (255, 255, 255, 255), mask.get_rect(), border_radius=int(S * 0.225))
     tile.blit(mask, (0, 0), special_flags=pygame.BLEND_RGBA_MULT)
     return pygame.transform.smoothscale(tile, (size, size))
+
+
+def make_icon(size, base, glyph, letter="?"):
+    """A rounded-square app icon with a gradient and a white glyph."""
+    tile = _gradient_tile(size * 2, base)
+    draw_glyph(tile, glyph, base, letter)
+    return _round_and_shrink(tile, size)
+
+
+MAX_ICON_FILE_BYTES = 10 * 1024 * 1024
+
+
+def make_image_icon(size, path, base):
+    """An app icon from a picture file (usually icon.png in the app's folder).
+
+    The picture is scaled to fill the rounded square and cropped to fit, so a
+    wide picture loses its sides. Transparent parts show the app's color.
+    Returns None if the file is missing, too big, or not a readable picture,
+    so the caller can fall back to a drawn icon.
+    """
+    try:
+        if os.path.getsize(path) > MAX_ICON_FILE_BYTES:
+            return None
+        image = pygame.image.load(path).convert_alpha()
+    except (pygame.error, OSError):
+        return None
+    iw, ih = image.get_size()
+    if iw < 1 or ih < 1:
+        return None
+    S = size * 2
+    scale = max(S / iw, S / ih)                      # cover the whole tile
+    fitted = pygame.transform.smoothscale(image, (max(S, round(iw * scale)), max(S, round(ih * scale))))
+    tile = _gradient_tile(S, base)
+    tile.blit(fitted, ((S - fitted.get_width()) // 2, (S - fitted.get_height()) // 2))
+    return _round_and_shrink(tile, size)
 
 
 def make_ring(size, color=ACCENT, width=5, pad=10):
