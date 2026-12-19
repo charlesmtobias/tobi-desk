@@ -34,7 +34,7 @@ COLORS = {
     "working":   theme.BLUE,
     "needs_you": theme.ORANGE,
     "done":      theme.GREEN,
-    "idle":      (242, 242, 247),
+    "idle":      theme.IDLE_BG,
 }
 LABELS = {
     "working": "Working",

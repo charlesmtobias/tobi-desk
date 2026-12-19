@@ -3,7 +3,8 @@
 Pages:
     Network             Wi-Fi name, signal, IP address, how to log in over SSH
     Claude status setup receiver status, host, port, and password for the hook
-    Display             brightness
+    Display             brightness, dark mode
+    Time & clock        12 or 24-hour clock, time zone
     System              temperature, memory, disk, uptime, power health
     Power               restart and shut down
 
@@ -32,18 +33,25 @@ import pygame
 import hardware
 import status_server
 import theme
+import timekeeping as tk
 
 SETTINGS_FILE = os.path.join(status_server.STATE_DIR, "settings.json")
 DRY_RUN = bool(os.environ.get("DESK_SETTINGS_DRY_RUN"))
 MIN_BRIGHTNESS = 0.1        # never allow a screen too dark to see and fix
 
-CARD = theme.CARD
-ACCENT = theme.ACCENT
-TEXT = theme.TEXT
-DIM = theme.DIM
-WHITE = theme.TEXT_ON_ACCENT
-TRACK = theme.TRACK
-TONES = {"ok": theme.TEXT_GREEN, "warn": theme.TEXT_ORANGE, "bad": theme.TEXT_RED, None: TEXT}
+CARD = ACCENT = TEXT = DIM = WHITE = TRACK = None
+TONES = {}
+
+
+def refresh_colors():
+    """Copy the theme's current colors. Called again when light / dark mode changes."""
+    global CARD, ACCENT, TEXT, DIM, WHITE, TRACK, TONES
+    CARD, ACCENT, TEXT, DIM = theme.CARD, theme.ACCENT, theme.TEXT, theme.DIM
+    WHITE, TRACK = theme.TEXT_ON_ACCENT, theme.TRACK
+    TONES = {"ok": theme.TEXT_GREEN, "warn": theme.TEXT_ORANGE, "bad": theme.TEXT_RED, None: TEXT}
+
+
+refresh_colors()
 
 
 # --------------------------------------------------------------------------
@@ -298,6 +306,29 @@ def power_command(action):
     return None
 
 
+_simulated_zone = ["America/Chicago"]      # used in test mode
+
+
+def current_zone():
+    return _simulated_zone[0] if DRY_RUN else tk.current_timezone()
+
+
+def set_timezone(zone):
+    """Change the device's time zone. Returns an error message or None."""
+    if DRY_RUN:
+        _simulated_zone[0] = zone
+        print("settings (test mode): would run timedatectl set-timezone", zone)
+        return None
+    try:
+        result = subprocess.run(["sudo", "-n", "timedatectl", "set-timezone", zone],
+                                capture_output=True, text=True, timeout=10)
+    except Exception as error:
+        return "Could not run: %s" % error
+    if result.returncode != 0:
+        return "Could not change it (needs admin rights)"
+    return None
+
+
 # --------------------------------------------------------------------------
 # The app
 # --------------------------------------------------------------------------
@@ -305,6 +336,7 @@ MENU = [
     ("Network", "network"),
     ("Claude status setup", "status"),
     ("Display", "display"),
+    ("Time & clock", "time"),
     ("System", "system"),
     ("Power", "power"),
 ]
@@ -335,6 +367,10 @@ class App:
         self.page = "menu"
         self.sel = 0                    # selected row on the main menu
         self.power_sel = 0
+        self.time_sel = 0               # row on the Time & clock page
+        self.display_sel = 0            # row on the Display page (0 brightness, 1 dark mode)
+        self.zone_sel = 0               # row on the time zone list
+        self.zone_current = ""
         self.confirm = None             # "reboot" / "poweroff" while confirming
         self.confirm_sel = 0            # 0 = Cancel, 1 = Yes
         self.message = ""
@@ -354,8 +390,16 @@ class App:
         self.rows_time = 0.0
         if page == "display":
             self.brightness = read_brightness()
+            self.display_sel = 0
         if page == "power":
             self.power_sel = 0
+        if page in ("time", "zones"):
+            self.zone_current = current_zone()
+        if page == "time":
+            self.time_sel = 0
+        if page == "zones":
+            zones = [zone for _, zone in tk.ZONES]
+            self.zone_sel = zones.index(self.zone_current) if self.zone_current in zones else 0
 
     def act(self, name):
         """name is UP, DOWN, LEFT, RIGHT, A, or B."""
@@ -373,11 +417,16 @@ class App:
             elif name == "B":
                 self.quit = True
         elif self.page == "display":
-            if name == "LEFT":
-                self.set_brightness((self.brightness or 1.0) - 0.1)
-            elif name == "RIGHT":
-                self.set_brightness((self.brightness or 1.0) + 0.1)
-            elif name in ("A", "B"):
+            if name in ("UP", "DOWN"):
+                self.display_sel = 1 - self.display_sel
+            elif name in ("LEFT", "RIGHT"):
+                if self.display_sel == 0:
+                    self.set_brightness((self.brightness or 1.0) + (0.1 if name == "RIGHT" else -0.1))
+                else:
+                    self.toggle_dark()
+            elif name == "A" and self.display_sel == 1:
+                self.toggle_dark()
+            elif name == "B":
                 self.go("menu")
         elif self.page == "power":
             if name in ("UP", "DOWN"):
@@ -387,8 +436,44 @@ class App:
                 self.confirm_sel = 0
             elif name == "B":
                 self.go("menu")
+        elif self.page == "time":
+            if name in ("UP", "DOWN"):
+                self.time_sel = 1 - self.time_sel
+            elif name == "A":
+                self.activate_time_row(self.time_sel)
+            elif name == "B":
+                self.go("menu")
+        elif self.page == "zones":
+            if name == "UP":
+                self.zone_sel = (self.zone_sel - 1) % len(tk.ZONES)
+            elif name == "DOWN":
+                self.zone_sel = (self.zone_sel + 1) % len(tk.ZONES)
+            elif name == "A":
+                self.apply_zone(self.zone_sel)
+            elif name == "B":
+                self.go("time")
         elif name in ("A", "B"):        # info pages
             self.go("menu")
+
+    def toggle_dark(self):
+        tk.set_setting("dark_mode", not theme.is_dark())
+        theme.reload()                  # switch this app's colors right away
+        refresh_colors()
+
+    def activate_time_row(self, row):
+        if row == 0:
+            tk.set_setting("clock_24h", not tk.use_24h())
+        else:
+            self.go("zones")
+
+    def apply_zone(self, index):
+        name, zone = tk.ZONES[index]
+        error = set_timezone(zone)
+        if error:
+            self.message = error
+        else:
+            self.zone_current = zone
+            self.message = "Time zone set to %s" % name
 
     def _act_confirm(self, name):
         if name in ("UP", "DOWN", "LEFT", "RIGHT"):
@@ -421,8 +506,7 @@ class App:
             return
         self.message = ""
         self.brightness = round(max(MIN_BRIGHTNESS, min(1.0, fraction)), 2)
-        self.settings["brightness"] = self.brightness
-        save_settings(self.settings)
+        tk.set_setting("brightness", self.brightness)
 
     def tap(self, pos):
         for rect, (kind, value) in self.taps:
@@ -440,7 +524,18 @@ class App:
                 self.confirm_sel = value
                 self.act("A")
             elif kind == "bar":
+                self.display_sel = 0
                 self.set_brightness((pos[0] - value.x) / value.width)
+            elif kind == "display_row":
+                self.display_sel = value
+                if value == 1:
+                    self.toggle_dark()
+            elif kind == "time_row":
+                self.time_sel = value
+                self.activate_time_row(value)
+            elif kind == "zone":
+                self.zone_sel = value
+                self.apply_zone(value)
             return
 
     # ---- drawing --------------------------------------------------------
@@ -453,6 +548,10 @@ class App:
             self.draw_display()
         elif self.page == "power":
             self.draw_power()
+        elif self.page == "time":
+            self.draw_time()
+        elif self.page == "zones":
+            self.draw_zones()
         elif self.page == "bye":
             self.draw_bye()
         else:
@@ -483,7 +582,7 @@ class App:
     def draw_menu(self):
         w, h = self.screen.get_size()
         self.header("Settings", "< Exit")
-        margin, row_h, gap, top = int(w * 0.04), int(h * 0.11), int(h * 0.02), int(h * 0.20)
+        margin, row_h, gap, top = int(w * 0.04), int(h * 0.095), int(h * 0.015), int(h * 0.20)
         for i, (label, _) in enumerate(MENU):
             rect = pygame.Rect(margin, top + i * (row_h + gap), w - 2 * margin, row_h)
             theme.card(self.screen, rect, ACCENT if i == self.sel else CARD, radius=18)
@@ -510,22 +609,101 @@ class App:
             self.screen.blit(surface, (rect.x + int(w * 0.26), mid - surface.get_height() // 2))
         self.text(hint or "B or tap Back to return", "small", DIM, margin, int(h * 0.93))
 
+    def switch(self, right, cy, on):
+        """An on / off switch whose right edge is at `right`."""
+        track = pygame.Rect(right - 100, cy - 28, 100, 56)
+        pygame.draw.rect(self.screen, theme.GREEN if on else TRACK, track, border_radius=28)
+        knob = (track.right - 28 if on else track.x + 28, track.centery)
+        pygame.draw.circle(self.screen, WHITE, knob, 23)
+        pygame.draw.circle(self.screen, theme.CARD_BORDER, knob, 23, 2)
+
     def draw_display(self):
         w, h = self.screen.get_size()
         self.header("Display", "< Back")
+        margin, top, gap = int(w * 0.04), int(h * 0.20), int(h * 0.02)
+
+        # Brightness: a card with a slider
+        card = pygame.Rect(margin, top, w - 2 * margin, int(h * 0.24))
+        selected = self.display_sel == 0
+        theme.card(self.screen, card, ACCENT if selected else CARD, radius=18)
+        fg = WHITE if selected else TEXT
+        self.screen.blit(self.fonts["item"].render("Brightness", True, fg), (card.x + 30, card.y + int(h * 0.03)))
         if self.brightness is None:
-            self.center("No adjustable backlight found", "item", TONES["bad"], int(h * 0.40))
+            note = self.fonts["small"].render("No adjustable backlight found", True, WHITE if selected else TONES["bad"])
+            self.screen.blit(note, (card.x + 30, card.y + int(h * 0.13)))
         else:
-            self.center("Brightness  %d%%" % round(self.brightness * 100), "title", TEXT, int(h * 0.28))
-            bar = pygame.Rect(int(w * 0.12), int(h * 0.50), int(w * 0.76), int(h * 0.12))
-            pygame.draw.rect(self.screen, TRACK, bar, border_radius=20)
+            percent = self.fonts["item"].render("%d%%" % round(self.brightness * 100), True, fg)
+            self.screen.blit(percent, (card.right - 30 - percent.get_width(), card.y + int(h * 0.03)))
+            bar = pygame.Rect(card.x + 30, card.y + int(h * 0.145), card.width - 60, int(h * 0.05))
+            track = tuple(int(c * 0.72) for c in ACCENT) if selected else TRACK
+            pygame.draw.rect(self.screen, track, bar, border_radius=bar.height // 2)
             fill = bar.copy()
-            fill.width = int(bar.width * self.brightness)
-            pygame.draw.rect(self.screen, ACCENT, fill, border_radius=20)
-            self.taps.append((bar, ("bar", bar)))
-            self.center("LEFT / RIGHT, or tap the bar", "small", DIM, int(h * 0.68))
+            fill.width = max(bar.height, int(bar.width * self.brightness))
+            pygame.draw.rect(self.screen, WHITE if selected else ACCENT, fill, border_radius=bar.height // 2)
+            self.taps.append((bar.inflate(0, 40), ("bar", bar)))     # checked before the card
+        self.taps.append((card, ("display_row", 0)))
+
+        # Dark mode: a card with a switch
+        row = pygame.Rect(margin, card.bottom + gap, w - 2 * margin, int(h * 0.12))
+        selected = self.display_sel == 1
+        theme.card(self.screen, row, ACCENT if selected else CARD, radius=18)
+        label = self.fonts["item"].render("Dark mode", True, WHITE if selected else TEXT)
+        self.screen.blit(label, (row.x + 30, row.centery - label.get_height() // 2))
+        self.switch(row.right - 30, row.centery, theme.is_dark())
+        self.taps.append((row, ("display_row", 1)))
+
         if self.message:
-            self.center(self.message, "small", TONES["bad"], int(h * 0.80))
+            self.center(self.message, "small", TONES["bad"], int(h * 0.74))
+        self.text("UP / DOWN choose  |  LEFT / RIGHT change  |  B goes back", "small", DIM, margin, int(h * 0.93))
+
+    def draw_time(self):
+        w, h = self.screen.get_size()
+        self.header("Time & clock", "< Back")
+        margin, row_h, gap, top = int(w * 0.04), int(h * 0.12), int(h * 0.02), int(h * 0.20)
+        zone = tk.zone_label(self.zone_current) if self.zone_current else "unknown"
+        for i, label in enumerate(("24-hour clock", "Time zone")):
+            rect = pygame.Rect(margin, top + i * (row_h + gap), w - 2 * margin, row_h)
+            selected = i == self.time_sel
+            theme.card(self.screen, rect, ACCENT if selected else CARD, radius=18)
+            surface = self.fonts["item"].render(label, True, WHITE if selected else TEXT)
+            self.screen.blit(surface, (rect.x + 30, rect.centery - surface.get_height() // 2))
+            if i == 0:
+                self.switch(rect.right - 30, rect.centery, tk.use_24h())
+            else:
+                surface = self.fonts["item"].render(zone + "   >", True, WHITE if selected else DIM)
+                self.screen.blit(surface, (rect.right - 30 - surface.get_width(),
+                                           rect.centery - surface.get_height() // 2))
+            self.taps.append((rect, ("time_row", i)))
+        now = tk.now_local()
+        preview = "Now:  %s   %s" % (tk.format_time(now), tk.format_date(now))
+        self.text(preview, "small", DIM, margin, top + 2 * (row_h + gap) + int(h * 0.03))
+        self.text("UP / DOWN choose  |  A changes it  |  B goes back", "small", DIM, margin, int(h * 0.93))
+
+    def draw_zones(self):
+        w, h = self.screen.get_size()
+        self.header("Time zone", "< Back")
+        visible, row_h, margin = 5, int(h * 0.105), int(w * 0.04)
+        first = max(0, min(self.zone_sel - 2, len(tk.ZONES) - visible))
+        for k in range(visible):
+            index = first + k
+            if index >= len(tk.ZONES):
+                break
+            name, zone = tk.ZONES[index]
+            rect = pygame.Rect(margin, int(h * 0.20) + k * row_h, w - 2 * margin, row_h - 10)
+            selected = index == self.zone_sel
+            theme.card(self.screen, rect, ACCENT if selected else CARD, radius=16, shadow_on=selected)
+            surface = self.fonts["item"].render(name, True, WHITE if selected else TEXT)
+            self.screen.blit(surface, (rect.x + 28, rect.centery - surface.get_height() // 2))
+            tag = "current" if zone == self.zone_current else zone
+            surface = self.fonts["small"].render(tag, True, WHITE if selected else (
+                theme.TEXT_GREEN if zone == self.zone_current else DIM))
+            self.screen.blit(surface, (rect.right - 28 - surface.get_width(),
+                                       rect.centery - surface.get_height() // 2))
+            self.taps.append((rect, ("zone", index)))
+        if self.message:
+            ok = self.message.startswith("Time zone set")
+            self.center(self.message, "small", TONES["ok"] if ok else TONES["bad"], int(h * 0.86))
+        self.text("UP / DOWN choose  |  A applies  |  B goes back", "small", DIM, margin, int(h * 0.93))
 
     def draw_power(self):
         w, h = self.screen.get_size()

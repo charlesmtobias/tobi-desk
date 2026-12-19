@@ -94,9 +94,14 @@ theme.py            the shared light, Apple-style look (colors, fonts, cards, ic
 apps/<name>/app.py  one folder per app; run as its own process
 apps/hello/         a minimal example to copy
 apps/status/        the Claude status display
-apps/settings/      device info, brightness, restart and shut down
+apps/settings/      device info, brightness, time and clock, restart and shut down
+apps/clock/         stopwatch, timer, pomodoro, world clock
+apps/picture_frame/ photo slideshow or a single full-screen photo
+pictures/           the photos the Picture Frame shows (not in git)
 status_server.py    background receiver for status messages (see below)
-tools/              scripts for the owner's other computer, not for this device
+timekeeping.py      shared clock settings, time formats, timers, alarms
+tools/              claude_status_hook.py runs on the owner's other computer;
+                    the *_boot.sh and start_launcher.sh scripts run on this device
 state/              runtime data (status, password); not in git
 ```
 
@@ -147,8 +152,10 @@ stop_recording(proc)                      # when TALK is released
 
 ## Look and feel
 
-The device uses a light, Apple-style theme, defined once in `theme.py`. The
-launcher, Settings, Status, and Hello all use it. New utility apps should too:
+The device uses an Apple-style theme with a light and a dark mode, defined once
+in `theme.py`. The launcher, Settings, Clock, Status, and Hello all use it. The
+owner picks the mode in Settings > Display (saved as `dark_mode` in
+`state/settings.json`). New utility apps should use the theme too:
 
 ```python
 import theme
@@ -158,6 +165,14 @@ font = theme.font(36, bold=True)                            # clean system font
 # colors: theme.TEXT, theme.DIM, theme.ACCENT, theme.GREEN, theme.ORANGE, ...
 ```
 
+Always write `theme.TEXT`, `theme.CARD`, and so on at the moment you draw. Never
+copy theme colors into your own module-level constants: the neutral colors change
+with the mode, and a copy would stay stuck in the old mode. An app reads the mode
+when it starts. Only the launcher and Settings switch live, by calling
+`theme.reload()`. The bright colors (`theme.ACCENT`, `GREEN`, `ORANGE`, ...) are
+the same in both modes. To test a mode, run with `DESK_THEME=dark` or
+`DESK_THEME=light`.
+
 Games and full-screen visuals may use their own style (Asteroids is black with
 white vector lines on purpose). Keep text large and touch targets big.
 
@@ -166,7 +181,7 @@ chooses its icon with two optional lines near the top of its `app.py`:
 
 ```python
 NAME = "My Game"
-ICON = "game"              # status, settings, hello, asteroids, clock, notes, game
+ICON = "game"              # status, settings, hello, asteroids, clock, notes, photos, game
 ICON_COLOR = "#FF9500"     # optional
 ```
 
@@ -247,16 +262,90 @@ brightness and restart or shut down.
   confirmation step that defaults to Cancel.
 - Test mode: `DESK_SETTINGS_DRY_RUN=1` simulates brightness and only prints what
   restart and shut down would do. Use it when developing on a laptop.
-- Not built yet: changing Wi-Fi from the screen (needs an on-screen keyboard),
-  sound volume (waits for the audio board), time zone and clock format.
+- The Time & clock page switches between a 12 and 24-hour clock and changes the
+  device's time zone from a short list (`timekeeping.ZONES`). The time zone is
+  changed with `sudo -n timedatectl set-timezone`, which only works when the
+  user has passwordless sudo (the Raspberry Pi OS default). If it says it needs
+  admin rights, run `sudo timedatectl set-timezone <Zone>` over SSH instead.
+- Not built yet: changing Wi-Fi from the screen (needs an on-screen keyboard)
+  and sound volume (waits for the audio board).
+
+## Picture Frame
+
+`apps/picture_frame/app.py` shows photos from the `pictures/` folder (the project
+folder, including sub-folders; override with `DESK_PICTURES_DIR`). JPG, PNG, BMP,
+GIF, and WebP work. iPhone HEIC does not (it counts them and tells the owner to
+export JPEGs). The folder is rescanned every minute, so photos copied in appear on
+their own. Copy photos over with, for example,
+`scp *.jpg user@host.local:desk/pictures/`.
+
+- Controls: LEFT / RIGHT previous and next, A pause or resume, B settings, SELECT
+  show the on-screen controls. Touch: swipe for previous and next, tap for the
+  controls. A paused frame is a lasting single full-screen photo: it reopens paused
+  on the same picture.
+- Settings (saved as `frame` in `state/settings.json`): how often to change, shuffle
+  or in order, fit the whole photo or fill the screen, fade, and a clock on the photo.
+- Photos are prepared on a background thread, one ahead, at screen size. With
+  Pillow (`python3-pil`) JPEGs decode at reduced size, the camera's rotation is
+  honored, and portrait photos get blurred sides instead of black bars. Without it
+  everything still works but phone photos can appear sideways.
+- An unreadable photo is skipped and remembered until the file changes.
+- Not built: albums, a way to choose a photo from a grid, uploading from a phone
+  browser, or starting the frame automatically after the screen sits idle.
+
+## Clock app and timers
+
+`apps/clock/app.py` has four tabs: Stopwatch, Timer, Pomodoro, and World Clock.
+LEFT / RIGHT change tabs. A is the main action (start, stop, pause, dismiss), B
+the secondary one (lap, reset, skip). Everything also has an on-screen button.
+The pomodoro runs 25 minutes of focus, a 5 minute break, and a 15 minute break
+after every fourth focus session (`POMO_LENGTHS` in `timekeeping.py`).
+
+All of the clock logic is in `timekeeping.py`, shared by the launcher, the Clock
+app, and Settings. Reuse it instead of writing new timer code:
+
+```python
+import timekeeping as tk
+tk.format_time(tk.now_local())          # "9:41 PM" or "21:41", honoring the setting
+tk.use_24h()                            # the 12 / 24-hour setting
+tk.get_setting("x", default); tk.set_setting("x", value)   # state/settings.json
+clock = tk.load_clock(); tk.save_clock(clock)              # state/clock.json
+```
+
+The stopwatch and the countdowns are saved as absolute wall-clock times in
+`state/clock.json`, so they keep running while another app is open. The home
+screen shows what is running as a small pill and rings when a timer finishes
+(with `tk.play_alarm()`). Limit: an alarm that goes off while a different app
+is open waits, and rings when the owner returns to the home screen. Tapping the
+time at the top of the home screen opens the Clock app.
+
+## Starting at boot
+
+The device is meant to boot straight into the launcher, with no desktop visible.
+
+- `tools/install_boot.sh` (run once on the Pi, as the normal user) edits the
+  desktop session's autostart (`~/.config/labwc/autostart`) so it runs
+  `tools/start_launcher.sh` instead of the panel and desktop background, adds a
+  systemd service (`desk-status.service`) that keeps `status_server.py` running,
+  and makes sure desktop auto-login is on and screen blanking is off.
+- `tools/start_launcher.sh` restarts the launcher if it crashes. If the launcher
+  exits normally (ESC on a keyboard) or keeps crashing right after starting, it
+  brings the regular desktop back, so there is always a way in. The launcher's
+  output goes to `state/launcher.log`.
+- `tools/uninstall_boot.sh` puts everything back to the normal desktop.
+- Over SSH the receiver can be controlled with `sudo systemctl status|restart
+  desk-status`, and the launcher can be restarted by rebooting.
+- The launcher re-applies the saved brightness each time it starts, because the
+  screen resets to full brightness at boot.
+- When changing the launcher, test it with `DESK_WINDOWED=1 python3 launcher.py`
+  first. A launcher that crashes at boot falls back to the desktop after a few
+  tries, so a mistake will not lock anyone out.
 
 ## Planned (not yet written)
 
 1. **Notes:** hold TALK to record a voice note, transcribe it, and save it to a
    file that syncs to the owner's main computer.
-2. **Game:** an Asteroids-style example showing the screen, joystick, and
-   buttons working together.
-3. Starting the launcher and the status receiver automatically at boot.
+2. Changing Wi-Fi from the screen, and sound volume.
 
 ## Known unknowns (update this file when verified)
 

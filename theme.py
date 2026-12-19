@@ -10,15 +10,24 @@ usually do.
     font = theme.font(36, bold=True)               # a clean system font
     icon = theme.make_icon(144, theme.GREEN, "status", "S")
 
-Colors follow Apple's system palette. Text on a light background uses TEXT
+Colors follow Apple's system palette. Text on a card or background uses TEXT
 and DIM; text on an ACCENT or colored fill uses TEXT_ON_ACCENT.
 
+There is a light and a dark mode (Settings > Display). The neutral colors (BG_*,
+CARD, TRACK, TEXT, DIM, ...) change with the mode, so ALWAYS write theme.TEXT,
+theme.CARD and so on where you draw, and never copy them into your own
+constants. An app picks up the current mode when it starts. The launcher and
+Settings switch live by calling theme.reload(). The bright accent colors (GREEN,
+ORANGE, ACCENT, ...) are the same in both modes. For testing, DESK_THEME=dark or
+DESK_THEME=light forces a mode.
+
 Icons are drawn in code by default. Built-in glyphs: status, settings, hello,
-asteroids, clock, notes, game. Anything else gets the app's first letter on a
+asteroids, clock, notes, photos, game. Anything else gets the app's first letter on a
 colored tile. An app can instead supply its own picture as icon.png in its
 folder (see make_image_icon).
 """
 
+import json
 import math
 import os
 
@@ -27,15 +36,33 @@ import pygame
 # --------------------------------------------------------------------------
 # Colors
 # --------------------------------------------------------------------------
-BG_TOP = (250, 250, 252)
-BG_BOTTOM = (233, 235, 241)
-CARD = (255, 255, 255)
-CARD_BORDER = (226, 228, 234)
-TRACK = (229, 229, 234)            # empty slider tracks, unselected buttons
-TEXT = (28, 28, 30)
-DIM = (110, 110, 118)              # secondary text
+# The colors that change with the mode. reload() copies the chosen set into this
+# module, so theme.TEXT, theme.CARD, ... always hold the current mode's colors.
+LIGHT = {
+    "BG_TOP": (250, 250, 252), "BG_BOTTOM": (233, 235, 241),
+    "CARD": (255, 255, 255), "CARD_BORDER": (226, 228, 234),
+    "TRACK": (229, 229, 234),              # empty slider tracks, unselected buttons
+    "TEXT": (28, 28, 30), "DIM": (110, 110, 118),
+    "TEXT_GREEN": (36, 138, 61), "TEXT_ORANGE": (201, 110, 0), "TEXT_RED": (215, 0, 21),
+    "GRAPHITE": (44, 44, 46),
+    "IDLE_BG": (242, 242, 247),            # the Status screen when nothing is happening
+    "DOT_INACTIVE": (190, 190, 196),       # page dots
+}
+DARK = {
+    "BG_TOP": (30, 30, 33), "BG_BOTTOM": (12, 12, 14),
+    "CARD": (44, 44, 48), "CARD_BORDER": (68, 68, 74),
+    "TRACK": (62, 62, 66),
+    "TEXT": (245, 245, 247), "DIM": (160, 160, 168),
+    "TEXT_GREEN": (52, 199, 89), "TEXT_ORANGE": (255, 159, 10), "TEXT_RED": (255, 87, 76),
+    "GRAPHITE": (74, 74, 80),
+    "IDLE_BG": (18, 18, 20),
+    "DOT_INACTIVE": (88, 88, 94),
+}
+globals().update(LIGHT)                    # defaults; the saved mode is applied at the bottom
+
 TEXT_ON_ACCENT = (255, 255, 255)
 
+# Bright colors, the same in both modes.
 ACCENT = (0, 122, 255)
 BLUE = ACCENT
 GREEN = (52, 199, 89)
@@ -47,13 +74,7 @@ INDIGO = (88, 86, 214)
 PINK = (255, 45, 85)
 YELLOW = (255, 204, 0)
 GRAY = (142, 142, 147)
-GRAPHITE = (44, 44, 46)
 PALETTE = [BLUE, GREEN, ORANGE, PURPLE, TEAL, PINK, INDIGO, RED]   # default tile colors
-
-# Darker variants of status colors, for text on a white card.
-TEXT_GREEN = (36, 138, 61)
-TEXT_ORANGE = (201, 110, 0)
-TEXT_RED = (215, 0, 21)
 
 BLUR = 16                           # shadow softness in pixels
 
@@ -235,6 +256,11 @@ def draw_glyph(surface, name, bg, letter="?"):
         pygame.draw.rect(surface, white, page, border_radius=int(8 * u))
         for y in (36, 50, 64):
             pygame.draw.line(surface, hole, P(34, y), P(66, y), int(5 * u))
+    elif name == "photos":
+        frame = pygame.Rect(int(16 * u), int(24 * u), int(68 * u), int(52 * u))
+        pygame.draw.rect(surface, white, frame, width=int(6 * u), border_radius=int(9 * u))
+        pygame.draw.circle(surface, white, P(36, 41), int(6 * u))
+        pygame.draw.polygon(surface, white, [P(26, 66), P(43, 48), P(54, 59), P(64, 50), P(75, 66)])
     elif name == "game":
         body = pygame.Rect(int(12 * u), int(30 * u), int(76 * u), int(42 * u))
         pygame.draw.rect(surface, white, body, border_radius=int(21 * u))
@@ -247,3 +273,46 @@ def draw_glyph(surface, name, bg, letter="?"):
     else:                                            # the app's first letter
         image = font(int(S * 0.58), bold=True).render(letter, True, white)
         surface.blit(image, (cx - image.get_width() // 2, cy - image.get_height() // 2))
+
+
+# --------------------------------------------------------------------------
+# Light and dark mode
+# --------------------------------------------------------------------------
+STATE_DIR = os.environ.get("DESK_STATE_DIR", os.path.join(os.path.dirname(os.path.abspath(__file__)), "state"))
+_dark = False
+
+
+def _wanted_dark():
+    """The mode the owner chose (Settings > Display), or the DESK_THEME override."""
+    forced = os.environ.get("DESK_THEME", "").strip().lower()
+    if forced in ("dark", "light"):
+        return forced == "dark"
+    try:
+        with open(os.path.join(STATE_DIR, "settings.json"), encoding="utf-8") as f:
+            return bool(json.load(f).get("dark_mode", False))
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+def is_dark():
+    return _dark
+
+
+def apply(dark):
+    """Switch this module's neutral colors to the dark or light set."""
+    global _dark
+    _dark = bool(dark)
+    globals().update(DARK if _dark else LIGHT)
+    _background_cache.clear()
+
+
+def reload():
+    """Re-read the saved mode. Returns True if it changed."""
+    wanted = _wanted_dark()
+    if wanted == _dark:
+        return False
+    apply(wanted)
+    return True
+
+
+apply(_wanted_dark())
